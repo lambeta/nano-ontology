@@ -153,6 +153,20 @@ def describe(engine: Engine, actor: Actor | None = None) -> dict[str, Any]:
     }
 
 
+_POLICY_TOOLS = {}
+for _name, _description in {
+    "onto_decide": "Preview policy obligations and guards without writing.",
+    "onto_available_actions": "List immediately executable policy actions.",
+    "onto_dispatch": "Execute required actions. Reuse the same event_id for retries and approval continuation.",
+}.items():
+    _fields = ["event", "object_type", "object_id"] + (["event_id"] if _name == "onto_dispatch" else [])
+    _POLICY_TOOLS[_name] = {
+        "description": _description,
+        "inputSchema": {"type": "object", "required": _fields, "additionalProperties": False,
+                        "properties": {k: {"type": "string", "minLength": 1} for k in _fields}},
+    }
+
+
 class MCPServer:
     def __init__(self, engine: Engine, actor: Actor, on_commit: Callable[[], None] | None = None):
         self.engine = engine
@@ -162,6 +176,8 @@ class MCPServer:
     # ---------------------------------------------------------------- tools
     def list_tools(self) -> list[dict[str, Any]]:
         tools = [{"name": n, **spec} for n, spec in _BUILTINS.items()]
+        if self.engine.onto.policy_types:
+            tools.extend({"name": n, **spec} for n, spec in _POLICY_TOOLS.items())
         for action in self.engine.onto.action_types.values():
             tools.append(
                 {
@@ -177,6 +193,18 @@ class MCPServer:
         """Return ``(payload, is_error)``."""
         eng = self.engine
         try:
+            if name in _POLICY_TOOLS and eng.onto.policy_types:
+                fields = _POLICY_TOOLS[name]["inputSchema"]["required"]
+                if set(args) != set(fields) or not all(isinstance(v, str) and v.strip() for v in args.values()):
+                    raise ActionError("expected string arguments: " + ", ".join(fields))
+                if name == "onto_decide":
+                    return eng.decide(actor=self.actor, **args).to_dict(), False
+                if name == "onto_available_actions":
+                    return {"actions": eng.available_actions(actor=self.actor, **args)}, False
+                receipt = eng.dispatch(actor=self.actor, **args)
+                if self.on_commit and any(r["webhooks"] for r in receipt["results"]):
+                    self.on_commit()
+                return receipt, False
             if name == "onto_describe":
                 return describe(eng, self.actor), False
             if name == "onto_query":

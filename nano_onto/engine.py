@@ -15,6 +15,7 @@ state the effects change, and an executed action always has its audit entry.
 from __future__ import annotations
 
 import operator
+import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -78,7 +79,10 @@ class ActionResult:
         return self.status == "executed"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if hasattr(self, "_dispatches"):
+            data["dispatches"] = self._dispatches
+        return data
 
 
 class ObjectView:
@@ -352,65 +356,68 @@ class Engine:
         if not isinstance(actor, Actor):
             raise ActionError("dispatch requires an actor")
         self._standalone()
+        with self.store.transaction():
+            return self._dispatch(event, object_type, object_id, actor, event_id)
+
+    def _dispatch(self, event, object_type, object_id, actor, event_id):
+        """Caller owns the serialized write transaction."""
         key = "dispatch:" + event_id
         target = [event, object_type, str(object_id), actor.as_env()]
-        with self.store.transaction():
-            self.check_version()
-            receipt = self.store.get_meta(key)
-            if receipt and receipt["target"] != target:
-                raise ActionError("event_id already bound to another dispatch")
-            policy = self.onto.policy_types.get(event)
-            if policy is None or policy.object_type != object_type:
-                raise ActionError("unknown policy or object type")
-            ot = self.onto.object_types[object_type]
-            self._check_read(ot, actor)
-            obj = self.view(object_type, str(object_id))
-            if obj is None or not self._visible(ot, obj.props, actor):
-                raise ActionError(f"{object_type} not found")
-            if receipt:
-                if receipt["status"] != "pending_approval":
-                    return receipt
-                pending = receipt["results"][-1]
-                request = self.store.get_approval(pending["request_id"])
-                if not request:
-                    raise ActionError("missing dispatch approval")
-                if request["status"] == "pending":
-                    return receipt
-                receipt["status"] = request["status"]
-            else:
-                decision = policy.evaluate(obj, actor)
-                receipt = dict(event_id=event_id, target=target, decision=decision.to_dict(),
-                               results=[], status="executed" if decision.mandatory_actions else
-                               "matched" if decision.matched else "unmatched")
-            plan = receipt["decision"]
-            results = receipt["results"]
-            if receipt["status"] == "executed":
-                for name in plan["mandatory_actions"][len(results):]:
-                    action = self.onto.action_types[name]
-                    param = next(iter(action.parameters))
-                    raw = {param: str(object_id)}
-                    result = ActionResult(status="denied", action=name)
-                    if action.allowed_roles is not None and actor.role not in action.allowed_roles:
-                        result.messages.append("role may not run action")
+        self.check_version()
+        receipt = self.store.get_meta(key)
+        if receipt and receipt["target"] != target:
+            raise ActionError("event_id already bound to another dispatch")
+        policy = self.onto.policy_types.get(event)
+        if policy is None or policy.object_type != object_type:
+            raise ActionError("unknown policy or object type")
+        ot = self.onto.object_types[object_type]
+        self._check_read(ot, actor)
+        obj = self.view(object_type, str(object_id))
+        if obj is None or not self._visible(ot, obj.props, actor):
+            raise ActionError(f"{object_type} not found")
+        if receipt:
+            if receipt["status"] != "pending_approval":
+                return receipt
+            pending = receipt["results"][-1]
+            request = self.store.get_approval(pending["request_id"])
+            if not request:
+                raise ActionError("missing dispatch approval")
+            if request["status"] == "pending":
+                return receipt
+            receipt["status"] = request["status"]
+        else:
+            decision = policy.evaluate(obj, actor)
+            receipt = dict(event_id=event_id, target=target, decision=decision.to_dict(),
+                           results=[], status="executed" if decision.mandatory_actions else
+                           "matched" if decision.matched else "unmatched")
+        plan = receipt["decision"]
+        results = receipt["results"]
+        if receipt["status"] == "executed":
+            for name in plan["mandatory_actions"][len(results):]:
+                action = self.onto.action_types[name]
+                param = next(iter(action.parameters))
+                raw = {param: str(object_id)}
+                result = ActionResult(status="denied", action=name)
+                if action.allowed_roles is not None and actor.role not in action.allowed_roles:
+                    result.messages.append("role may not run action")
+                else:
+                    resolved, raw = self._resolve_params(action, raw, actor)
+                    current = policy.evaluate(resolved[param], actor)
+                    if current.matched != plan["matched"] or name not in current.mandatory_actions:
+                        result.messages.append("obligation changed during dispatch")
                     else:
-                        resolved, raw = self._resolve_params(action, raw, actor)
-                        current = policy.evaluate(resolved[param], actor)
-                        if current.matched != plan["matched"] or name not in current.mandatory_actions:
-                            result.messages.append("obligation changed during dispatch")
-                        else:
-                            self._decide(action, resolved, raw, actor, result)
-                    self._audit(result, actor, raw, "dispatch")
-                    results.append(result.to_dict())
-                    receipt["status"] = result.status
-                    if not result.ok:
-                        break
-            self.store.set_meta(key, receipt)
-            self.store.log(actor.as_env(), "dispatch", event, receipt["status"],
-                           {"event_id": event_id, "object_id": str(object_id), "branch": plan["matched"],
-                            "notification": plan["notification"], "requests": [
-                                row["request_id"] for row in results if row["request_id"]]})
-            return receipt
-
+                        self._decide(action, resolved, raw, actor, result)
+                self._audit(result, actor, raw, "dispatch")
+                results.append(result.to_dict())
+                receipt["status"] = result.status
+                if not result.ok:
+                    break
+        self.store.set_meta(key, receipt)
+        self.store.log(actor.as_env(), "dispatch", event, receipt["status"],
+                       {"event_id": event_id, "object_id": str(object_id), "branch": plan["matched"],
+                        "notification": plan["notification"], "requests": [
+                            row["request_id"] for row in results if row["request_id"]]})
+        return receipt
     def available_actions(self, event: str, object_type: str, object_id: str, actor: Actor) -> list[str]:
         """Return immediately executable actions only. See decide() for pending approvals."""
         decision = self.decide(event, object_type, object_id, actor)
@@ -517,6 +524,18 @@ class Engine:
             result.messages.append("dry run: all rules pass, effects were not applied")
         else:
             self._apply(action, resolved, requester, result)
+            for policy in self.onto.policy_types.values():
+                if action.name not in policy.on_actions:
+                    continue
+                targets = dict.fromkeys(change["pk"] for change in result._changes
+                                        if change.get("type") == policy.object_type and
+                                        change.get("before") != change["set"])
+                for pk in targets:
+                    receipt = self._dispatch(policy.event, policy.object_type, pk, requester, uuid.uuid4().hex)
+                    if viewer == requester:
+                        result._dispatches = getattr(result, "_dispatches", []) + [receipt]
+                    for attempt in receipt["results"]:
+                        result.webhooks.extend(attempt["webhooks"])
             result.status = "executed"
             if request:
                 self.store.update_approval(request["id"], status="executed")
@@ -524,6 +543,8 @@ class Engine:
     @staticmethod
     def _failed(result: ActionResult, exc: Exception) -> None:
         text = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        if hasattr(result, "_dispatches"):
+            del result._dispatches
         partial = result.created or result.updated or result.webhooks
         result.status, result.created, result.updated, result.webhooks = "invalid", {}, [], []
         result.messages.append(f"effects failed and were rolled back: {text}" if partial else text)

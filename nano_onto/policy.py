@@ -1,4 +1,4 @@
-"""First-match policies over a single stored object. No writes or dispatch."""
+"""First-match policies over a single stored object. Includes optional source action subscriptions."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -42,6 +42,8 @@ class Policy:
     actions: tuple[str, ...]
     branches: tuple[Branch, ...]
 
+    on_actions: tuple[str, ...] = ()
+
     def evaluate(self, obj, actor) -> Decision:
         decision = Decision(self.event, self.object_type, obj.pk)
         for branch in self.branches:
@@ -72,7 +74,7 @@ def parse_policies(raw, onto, errors):
     policies = {}
     for event, item in _mapping(raw, "policy_types", errors).items():
         path = f"policy_types.{event}"
-        spec = _mapping(item, path, errors, {"object_type", "actions", "branches"})
+        spec = _mapping(item, path, errors, {"object_type", "actions", "branches", "on_actions"})
         target = spec.get("object_type")
         actions = names(spec.get("actions"), path)
         if not isinstance(target, str) or target not in onto.object_types or not actions:
@@ -112,5 +114,10 @@ def parse_policies(raw, onto, errors):
             branches.append(Branch(key, rank, when, require, allow, notify))
         if not branches:
             errors.append(f"{path}: expected nonempty branches")
-        policies[event] = Policy(event, target, actions, tuple(sorted(branches, key=lambda b: b.priority)))
+        sources = names(spec.get("on_actions", []), path + ".on_actions")
+        policies[event] = Policy(event, target, actions, tuple(sorted(branches, key=lambda b: b.priority)), sources)
+    for policy in policies.values():
+        for source in policy.on_actions:
+            if source not in onto.action_types or source in owners:
+                errors.append(f"policy_types.{policy.event}: expected an unmanaged source action, got {source}")
     return policies

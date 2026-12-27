@@ -208,3 +208,72 @@ def test_continue_after_restart(tmp_path):
     assert e.store.get("Package", "1")["status"] == "archived"
     assert dispatch(e) == done
     e.store.close()
+
+
+def subscribed(source="inspect"):
+    data = yaml.safe_load(SPEC.read_text())
+    data["policy_types"]["inspection_result"]["on_actions"] = [source]
+    data["action_types"]["inspect"] = {
+        "parameters": data["action_types"]["release"]["parameters"],
+        "effects": [{"update": "params.package", "set": {"inspection": "'failed'"}}] * 2,
+    }
+    e = Engine(Ontology.from_dict(data))
+    e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "pending"}]}})
+    return e
+
+
+def test_subscription():
+    e = subscribed()
+    assert e.explain("inspect", PARAMS, USER).ok
+    assert e.store.get("Package", "1")["status"] == "new"
+    receipt, = e.execute("inspect", PARAMS, USER).to_dict()["dispatches"]
+    assert receipt["status"] == "executed"
+    assert e.store.get("Package", "1")["status"] == "held"
+    assert dispatch(e, key=receipt["event_id"]) == receipt
+    assert "dispatches" not in e.execute("inspect", PARAMS, USER).to_dict()
+    for source in ("release", "missing"):
+        with pytest.raises(SchemaError):
+            subscribed(source)
+
+
+def test_subscription_rollback(monkeypatch):
+    e = subscribed()
+    def interrupt(*args):
+        raise ActionError("interrupted")
+    monkeypatch.setattr(e.store, "set_meta", interrupt)
+    assert e.execute("inspect", PARAMS, USER).status == "invalid"
+    assert e.store.get("Package", "1")["inspection"] == "pending"
+    assert e.store.get("Package", "1")["status"] == "new"
+
+
+def test_policy_mcp():
+    from nano_onto.mcp_server import MCPServer
+
+    server = MCPServer(engine("failed"), USER)
+    target = dict(zip(("event", "object_type", "object_id"), ARGS))
+    tools = {t["name"] for t in server.list_tools()}
+    assert {"onto_decide", "onto_dispatch", "onto_available_actions"} <= tools
+    assert server.call_tool("onto_decide", target)[0]["matched"] == "hold"
+    assert server.call_tool("onto_available_actions", target) == ({"actions": ["quarantine"]}, False)
+    assert server.call_tool("onto_dispatch", target)[1]
+    args = dict(target, event_id="id")
+    assert server.call_tool("onto_dispatch", dict(args, actor="other"))[1]
+    receipt, error = server.call_tool("onto_dispatch", args)
+    assert not error and receipt["status"] == "executed"
+    assert server.call_tool("onto_dispatch", args) == (receipt, False)
+
+
+def test_subscribed_approval():
+    data = yaml.safe_load(SPEC.read_text())
+    data["policy_types"]["inspection_result"]["on_actions"] = ["inspect"]
+    data["action_types"]["inspect"] = {
+        "parameters": data["action_types"]["release"]["parameters"],
+        "effects": [{"update": "params.package", "set": {"inspection": "'failed'"}}],
+    }
+    data["action_types"]["quarantine"]["rules"] = data["action_types"]["release"]["rules"]
+    e = Engine(Ontology.from_dict(data))
+    e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "pending"}]}})
+    receipt, = e.execute("inspect", PARAMS, USER).to_dict()["dispatches"]
+    assert receipt["status"] == "pending_approval"
+    assert e.approve(receipt["results"][0]["request_id"], BOSS).ok
+    assert dispatch(e, key=receipt["event_id"])["status"] == "executed"

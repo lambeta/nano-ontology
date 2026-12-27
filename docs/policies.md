@@ -65,6 +65,38 @@ A denial or rejection stops the sequence. Completed actions remain committed.
 An exception rolls back the current dispatch transaction including audit and
 receipt writes. Approvals run in separate transactions.
 
-The host supplies events and handles delivery. Dispatch does not subscribe
-to database changes or recursively trigger other policies. Deduplication
-applies to dispatch receipts, not direct execute calls or external messages.
+## MCP and HTTP
+
+An ontology with policies exposes these tools over stdio and the authenticated
+HTTP JSON-RPC endpoint `POST /mcp`. Use `tools/call` with the tool name and
+string arguments. The server assigns the actor from the session or bearer token.
+Only grant access to trusted users who may see policy traces.
+
+- `onto_decide` takes event, object_type and object_id.
+- `onto_available_actions` takes the same arguments and returns an actions list.
+- `onto_dispatch` additionally requires event_id. Inspect the receipt status
+  for business denials. Use `onto_approve` or `onto_reject` as the approver,
+  then repeat the dispatch as the original requester.
+
+Example request body for the inspection example:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"onto_dispatch","arguments":{"event":"inspection_result","object_type":"Package","object_id":"P1","event_id":"inspection-42"}}}
+```
+
+## Automatic action subscriptions
+
+Add `on_actions: [inspect]` alongside `branches` in a policy when the ontology
+defines an unmanaged source action named inspect. After applying the source
+effects the engine dispatches once per created or changed target object in the
+same transaction under the requester's identity. A pending source action fires
+only on execution. No-op updates, link-only effects, dry runs, seed loading
+and external SQL writes do not trigger events. Managed sources are rejected
+to prevent recursive dispatch.
+
+The source result includes dispatches for the requester. An approving actor
+does not receive another user's policy traces. Each subscription generates
+a fresh event ID recorded in the audit log. Use that ID for continuation.
+A denied or pending obligation does not undo the source write. Exceptions
+roll back the transaction. Deduplication covers dispatch retries, not repeated
+source calls. Hosts remain responsible for delivery of notifications.

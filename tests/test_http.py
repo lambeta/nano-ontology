@@ -142,3 +142,25 @@ def test_cli_token(tmp_path, capsys):
     assert "nonto_" in capsys.readouterr().out
     assert main(["token", "--tokens", path, "--actor", "alice", "--revoke"]) == 0
     assert "revoked 1" in capsys.readouterr().out
+
+
+def test_policy_http(tmp_path):
+    from test_policy import engine
+
+    tokens = tmp_path / "tokens.yaml"
+    token = issue_token(tokens, "sam", "operator")
+    e = engine("failed")
+    with make_server(e, tokens, port=0) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_port}"
+            args = dict(event="inspection_result", object_type="Package", object_id="1")
+            assert call(url, token, "onto_decide", **args)["structuredContent"]["matched"] == "hold"
+            assert call(url, token, "onto_dispatch", **args, actor="boss", event_id="1")["isError"]
+            receipt = call(url, token, "onto_dispatch", **args, event_id="1")["structuredContent"]
+            assert receipt["target"][-1]["id"] == "sam"
+            assert receipt["status"] == "executed"
+        finally:
+            httpd.shutdown()
+            thread.join()
