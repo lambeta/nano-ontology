@@ -25,6 +25,7 @@ from typing import Any
 import yaml
 
 from . import expr
+from .policy import Policy, parse_policies
 
 PRIMITIVE_TYPES = {"string", "number", "integer", "boolean", "date"}
 CARDINALITIES = {"many_to_one", "one_to_one", "one_to_many", "many_to_many"}
@@ -40,7 +41,7 @@ _INT = re.compile(r"[+-]?[0-9]+")
 _FLOAT = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")
 
 _TOP_KEYS = {"name", "version", "description", "roles", "object_types", "link_types", "action_types", "webhooks",
-             "causal"}
+             "causal", "policy_types"}
 AGGREGATES = ("count", "sum", "min", "max", "avg")
 _DERIVED_KEYS = {*AGGREGATES, "expr", "over", "direction", "where", "label", "description", "readable_by"}
 _ROLE_KEYS = {"label", "description"}
@@ -271,6 +272,8 @@ class Ontology:
     description: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
+    policy_types: dict[str, Policy] = field(default_factory=dict)
+
     # ------------------------------------------------------------------ loading
     @classmethod
     def load(cls, path: str | Path) -> "Ontology":
@@ -308,6 +311,8 @@ class Ontology:
         _parse_causal(top.get("causal"), onto, errors)
         if not errors:
             errors.extend(onto.check())
+        if not errors:
+            onto.policy_types = parse_policies(top.get("policy_types"), onto, errors)
         if errors:
             raise SchemaError(errors)
         return onto

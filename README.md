@@ -526,3 +526,7 @@ The suite runs every backend it can find: SQLite always, DuckDB and LadybugDB if
 <p align="center">
   <sub>If nano-onto keeps an agent of yours in line, a ⭐ helps others find it. MIT License.</sub>
 </p>
+
+### Fork extension: native policies
+
+[Policy schema and Python SDK](docs/policies.md) support read-only decisions, action discovery, and enforcement on execution and approval.

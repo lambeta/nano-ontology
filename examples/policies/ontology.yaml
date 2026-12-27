@@ -1,0 +1,47 @@
+name: release
+roles:
+  operator: {}
+  supervisor: {}
+object_types:
+  Package:
+    primary_key: code
+    properties:
+      code: {type: string, required: true}
+      inspection: {type: string, enum: [pending, failed, passed], required: true}
+      status: {type: string, default: new}
+action_types:
+  quarantine:
+    allowed_roles: [operator]
+    parameters:
+      package: {type: object_ref, object_type: Package}
+    effects:
+      - update: params.package
+        set: {status: "'held'"}
+  release:
+    allowed_roles: [operator]
+    parameters:
+      package: {type: object_ref, object_type: Package}
+    rules:
+      - id: signoff
+        when: "True"
+        then: {require_approval: supervisor}
+    effects:
+      - update: params.package
+        set: {status: "'released'"}
+policy_types:
+  inspection_result:
+    object_type: Package
+    actions: [quarantine, release]
+    branches:
+      wait:
+        priority: 30
+        when: "obj.status == 'new'"
+        notify: await_inspection
+      hold:
+        priority: 10
+        when: "obj.status == 'new' and obj.inspection == 'failed'"
+        require: [quarantine]
+      ready:
+        priority: 20
+        when: "obj.status == 'new' and obj.inspection == 'passed'"
+        allow: [release]

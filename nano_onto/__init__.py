@@ -7,6 +7,7 @@ rules, with whose approval -- and nano-onto enforces that outside the model.
 __version__ = "0.2.0"
 
 from .engine import ActionError, ActionResult, Actor, Engine, ObjectView, QueryPage, VersionError  # noqa: E402
+from .policy import Decision  # noqa: E402
 from .expr import ExprError  # noqa: E402
 from .schema import Ontology, SchemaError  # noqa: E402
 from .store import Store, StoreError, open_store  # noqa: E402
@@ -16,6 +17,7 @@ __all__ = [
     "ActionError",
     "ActionResult",
     "Actor",
+    "Decision",
     "Engine",
     "ExprError",
     "LadybugStore",

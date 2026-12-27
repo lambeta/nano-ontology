@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import expr
+from .policy import Decision
 from .schema import ActionType, ObjectType, Ontology, ParamSpec, PropertySpec, coerce
 from .store import Store, StoreError
 
@@ -315,6 +316,39 @@ class Engine:
                 for k, v in props.items()}
 
     # ------------------------------------------------------------- actions
+    def decide(self, event: str, object_type: str, object_id: str, actor: Actor) -> Decision:
+        """Evaluate a stored snapshot without applying effects or writing audit/approval rows."""
+        if not isinstance(actor, Actor):
+            raise ActionError("a policy decision requires an actor")
+        policy = self.onto.policy_types.get(event)
+        if policy is None or policy.object_type != object_type:
+            raise ActionError(f"unknown policy for {event!r} on {object_type!r}")
+        self._standalone()
+        with self.store.transaction():
+            ot = self.onto.object_types[object_type]
+            self._check_read(ot, actor)
+            obj = self.view(object_type, str(object_id))
+            if obj is None or not self._visible(ot, obj.props, actor):
+                raise ActionError(f"{object_type} not found")
+            decision = policy.evaluate(obj, actor)
+            for name in decision.mandatory_actions + decision.permitted_actions:
+                action = self.onto.action_types[name]
+                if action.allowed_roles is not None and actor.role not in action.allowed_roles:
+                    decision.availability[name] = "denied"
+                    continue
+                param = next(iter(action.parameters))
+                preview = ActionResult(status="invalid", action=name, dry_run=True)
+                self._decide(action, {param: obj}, {param: obj.pk}, actor, preview)
+                decision.availability[name] = {
+                    "executed": "available", "pending_approval": "pending_approval"
+                }.get(preview.status, "denied")
+            return decision
+
+    def available_actions(self, event: str, object_type: str, object_id: str, actor: Actor) -> list[str]:
+        """Return immediately executable actions only. See decide() for pending approvals."""
+        decision = self.decide(event, object_type, object_id, actor)
+        return [name for name, status in decision.availability.items() if status == "available"]
+
     def explain(self, action_name: str, params: dict[str, Any], actor: Actor) -> ActionResult:
         """Evaluate an action without changing anything."""
         return self.execute(action_name, params, actor, dry_run=True)
@@ -366,6 +400,17 @@ class Engine:
         shadow world first; nothing is written unless the action is really executed. The impact
         is masked for ``viewer``, who receives the result (the requester, or the last approver).
         """
+        for policy in self.onto.policy_types.values():
+            if action.name in policy.actions:
+                decision = policy.evaluate(next(iter(resolved.values())), requester)
+                result.trace.extend(dict(t, rule=policy.event, fired=t["matched"], when=t["branch"],
+                                         outcome="selected" if t["matched"] else None) for t in decision.trace)
+                if action.name in decision.prohibited_actions:
+                    result.status = "denied"
+                    result.messages.append(f"denied by policy {policy.event}")
+                    if request:
+                        self.store.update_approval(request["id"], status="denied")
+                    return
         viewer = viewer or requester
         satisfied = set(request["approved_by"]) if request else set()
         consequence = [r for r in action.rules if r.after]
