@@ -14,13 +14,14 @@ args = ("inspection_result", "Package", "P1", actor)
 decision = engine.decide(*args)
 assert decision.mandatory_actions == ["quarantine"]
 assert engine.available_actions(*args) == ["quarantine"]
-result = engine.execute("quarantine", {"package": "P1"}, actor)
-assert result.ok
+receipt = engine.dispatch(*args, event_id="inspection-42")
+assert receipt["status"] == "executed"
+assert engine.dispatch(*args, event_id="inspection-42") == receipt
 ```
 
 ## Contract
 
-- Phase 1 supports actions with one required object reference. An action can
+- Dispatch supports actions with one required object reference. An action can
   belong to only one policy. Other actions retain their original semantics.
   Include every action that must be governed, including alternate write paths.
 - Each branch has a distinct integer priority and a string expression over
@@ -40,6 +41,30 @@ assert result.ok
 - Policy results can reveal information about conditions. Use trusted actors
   and avoid exposing decisions about sensitive fields to unauthorized audiences.
 
-The caller is responsible for submitting mandatory actions and sending notifications.
-There is no automatic dispatch, scheduling, multi-action ordering or event delivery
-in this version. The SDK has no domain-specific handlers.
+## Dispatching a trusted event
+
+Call `dispatch` when the source publishes a new snapshot, even if the agent
+proposes no write. Use a stable, globally unique event ID per store. Reuse it
+only for retries by the same actor on the same event and object. Receipts
+persist in store metadata. Keep the store across retries and protect access
+to the original decision trace. Dispatch rechecks read access on replay.
+
+The engine selects the first matching branch under the store lock and runs
+only its required actions, in declaration order. Optional actions remain
+explicit calls. Each action must still be required by that branch and pass
+its own checks. The receipt contains the original decision, the initial
+action attempts in results, and the overall status. A notification is a code
+for the host to deliver. A branch without obligations returns matched.
+No branch returns unmatched. Neither writes business objects.
+
+On pending_approval, use the last result's request_id with the usual
+approve or reject API. Retry dispatch with the original event ID to observe
+the outcome and continue any remaining actions. The original attempt stays
+in the trace. Approval rechecks action eligibility as the original requester.
+A denial or rejection stops the sequence. Completed actions remain committed.
+An exception rolls back the current dispatch transaction including audit and
+receipt writes. Approvals run in separate transactions.
+
+The host supplies events and handles delivery. Dispatch does not subscribe
+to database changes or recursively trigger other policies. Deduplication
+applies to dispatch receipts, not direct execute calls or external messages.

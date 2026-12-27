@@ -91,3 +91,120 @@ def test_policy_does_not_override_action_guards():
     e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "failed"}]}})
     assert e.decide(*ARGS, USER).availability == {"quarantine": "denied"}
     assert e.available_actions(*ARGS, USER) == []
+
+
+def dispatch(e, actor=USER, key="evt"):
+    return e.dispatch(*ARGS, actor, event_id=key)
+
+
+def test_dispatch_replay_and_identity():
+    e = engine("failed")
+    result = dispatch(e)
+    assert result["status"] == "executed"
+    assert e.store.get("Package", "1")["status"] == "held"
+    before = e.store.audit_rows()
+    assert dispatch(e) == result
+    assert e.store.audit_rows() == before
+    assert dispatch(e, key="next")["status"] == "unmatched"
+    with pytest.raises(ActionError):
+        dispatch(e, BOSS)
+    with pytest.raises(ActionError):
+        dispatch(e, key="")
+    with e.store.transaction(), pytest.raises(ActionError):
+        dispatch(e)
+
+
+def test_notify_optional_and_role_denied():
+    assert dispatch(engine("pending"))["decision"]["notification"] == "await_inspection"
+    e = engine("passed")
+    assert dispatch(e)["results"] == []
+    assert not e.pending()
+    assert dispatch(engine("failed"), BOSS)["status"] == "denied"
+
+
+def custom_engine(rules):
+    data = yaml.safe_load(SPEC.read_text())
+    data["action_types"]["quarantine"]["rules"] = rules
+    e = Engine(Ontology.from_dict(data))
+    e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "failed"}]}})
+    return e
+
+
+@pytest.mark.parametrize("outcome", ["executed", "denied", "rejected"])
+def test_dispatch_resume(outcome):
+    e = custom_engine([{"id": "gate", "when": "True", "then": {"require_approval": "supervisor"}}])
+    receipt = dispatch(e)
+    assert receipt["status"] == "pending_approval"
+    assert dispatch(e) == receipt and len(e.pending()) == 1
+    rid = receipt["results"][0]["request_id"]
+    if outcome == "denied":
+        with e.store.transaction():
+            e.store.update("Package", "1", {"inspection": "passed"})
+    (e.reject if outcome == "rejected" else e.approve)(rid, BOSS)
+    assert dispatch(e)["status"] == outcome
+    assert dispatch(e)["status"] == outcome
+    assert e.store.get("Package", "1")["status"] == ("held" if outcome == "executed" else "new")
+
+
+def test_dispatch_consequence():
+    e = custom_engine([{"id": "stop", "when": "after.params.package.status == 'held'", "then": "deny"}])
+    assert dispatch(e)["status"] == "denied"
+    assert e.store.get("Package", "1")["status"] == "new"
+
+
+def test_dispatch_rollback(monkeypatch):
+    e = engine("failed")
+    before = e.store.audit_rows()
+    original = e.store.set_meta
+
+    def fail(key, value):
+        original(key, value)
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as m:
+        m.setattr(e.store, "set_meta", fail)
+        with pytest.raises(RuntimeError):
+            dispatch(e)
+    assert e.store.audit_rows() == before
+    assert e.store.get("Package", "1")["status"] == "new"
+    assert dispatch(e)["status"] == "executed"
+
+
+def test_order_and_revalidation():
+    data = yaml.safe_load(SPEC.read_text())
+    policy = data["policy_types"]["inspection_result"]
+    policy["branches"]["hold"]["require"] = ["quarantine", "release"]
+    e = Engine(Ontology.from_dict(data))
+    e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "failed"}]}})
+    result = dispatch(e)
+    assert [r["status"] for r in result["results"]] == ["executed", "denied"]
+    assert not e.pending()
+    assert dispatch(e) == result
+
+
+def test_continue_after_restart(tmp_path):
+    from nano_onto.store import Store
+
+    data = yaml.safe_load(SPEC.read_text())
+    policy = data["policy_types"]["inspection_result"]
+    policy["branches"]["ready"] = {"priority": 20, "when": "obj.inspection == 'passed'",
+                                   "require": ["release", "archive"]}
+    policy["actions"].append("archive")
+    data["action_types"]["archive"] = {
+        "parameters": data["action_types"]["release"]["parameters"],
+        "effects": [{"update": "params.package", "set": {"status": "'archived'"}}],
+    }
+    path = str(tmp_path / "events.db")
+    e = Engine(Ontology.from_dict(data), Store(path))
+    e.load_seed({"objects": {"Package": [{"code": "1", "inspection": "passed"}]}})
+    receipt = dispatch(e)
+    e.store.close()
+    e = Engine(Ontology.from_dict(data), Store(path))
+    assert dispatch(e) == receipt
+    assert e.approve(receipt["results"][0]["request_id"], BOSS).ok
+    done = dispatch(e)
+    assert done["status"] == "executed"
+    assert [r["action"] for r in done["results"]] == ["release", "archive"]
+    assert e.store.get("Package", "1")["status"] == "archived"
+    assert dispatch(e) == done
+    e.store.close()
